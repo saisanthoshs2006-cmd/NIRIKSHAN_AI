@@ -122,6 +122,10 @@ app.post('/api/investigation-brief', async (req, res) => {
   }
 })
 
-app.listen(port, () => {
-  console.log(`NIRIKSHAN AI backend running on http://localhost:${port}`)
-})
+if (process.env.VERCEL !== '1') {
+  app.listen(port, () => {
+    console.log(`NIRIKSHAN AI backend running on http://localhost:${port}`)
+  })
+}
+
+export default app
