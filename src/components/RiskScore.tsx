@@ -12,10 +12,10 @@ export function RiskScore({ score, size = 'md' }: RiskScoreProps) {
 
   return (
     <div className="flex items-center gap-3">
-      <div className={`relative overflow-hidden rounded-full bg-slate-800 ${barSize}`}>
+      <div className={`relative overflow-hidden rounded-full bg-slate-100 ${barSize}`}>
         <div className={`h-full rounded-full ${color}`} style={{ width }} />
       </div>
-      <span className="text-sm font-medium text-slate-200">{score}</span>
+      <span className="text-sm font-medium text-slate-700">{score}</span>
     </div>
   )
 }

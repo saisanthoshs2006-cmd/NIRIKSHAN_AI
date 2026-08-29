@@ -1,10 +1,10 @@
 import type { RiskLevel } from '../data/mockData'
 
 const toneMap: Record<RiskLevel, string> = {
-  Low: 'bg-emerald-500/10 text-emerald-300 ring-1 ring-inset ring-emerald-500/20',
-  Medium: 'bg-amber-500/10 text-amber-300 ring-1 ring-inset ring-amber-500/20',
-  High: 'bg-orange-500/10 text-orange-300 ring-1 ring-inset ring-orange-500/25',
-  Critical: 'bg-red-500/10 text-red-300 ring-1 ring-inset ring-red-500/25',
+  Low: 'bg-emerald-50 text-emerald-700 ring-1 ring-inset ring-emerald-200',
+  Medium: 'bg-amber-50 text-amber-700 ring-1 ring-inset ring-amber-200',
+  High: 'bg-orange-50 text-orange-700 ring-1 ring-inset ring-orange-200',
+  Critical: 'bg-red-50 text-red-700 ring-1 ring-inset ring-red-200',
 }
 
 interface RiskBadgeProps {

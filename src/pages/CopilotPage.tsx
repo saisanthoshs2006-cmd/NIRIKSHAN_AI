@@ -1,6 +1,8 @@
 import { useMemo, useState } from 'react'
 import { ArrowRight, Bot, MessageSquareQuote, Send, Sparkles } from 'lucide-react'
-import { mpladsWorks } from '../data/mockData'
+import type { MpladsWork } from '../data/mockData'
+import { useWorks } from '../hooks/useWorks'
+import { apiFetch } from '../lib/api'
 
 type ChatMessage = {
   id: string
@@ -14,14 +16,19 @@ type ChatMessage = {
   }>
 }
 
-const suggestionPrompts = [
-  'Which works should I investigate today?',
-  'Why is MPL-4821 risky?',
-  'Show delayed works',
-  'Show potential duplicates',
-  'Show high risk works in Chennai',
-  'What is the biggest financial anomaly?',
-]
+const buildSuggestionPrompts = (works: MpladsWork[]): string[] => {
+  const topRisk = [...works].sort((a, b) => (b.riskScore ?? 0) - (a.riskScore ?? 0))[0]
+  const districtWithHighRisk = works.find((work) => work.riskLevel === 'High' || work.riskLevel === 'Critical')?.district
+
+  return [
+    'Which works should I investigate today?',
+    topRisk ? `Why is ${topRisk.id} risky?` : 'Why is this work risky?',
+    'Show delayed works',
+    'Show potential duplicates',
+    districtWithHighRisk ? `Show high risk works in ${districtWithHighRisk}` : 'Show high risk works in my district',
+    'What is the biggest financial anomaly?',
+  ]
+}
 
 const formatCurrency = (amount: number) =>
   new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 0 }).format(amount)
@@ -34,7 +41,7 @@ const getRiskLabel = (score: number) => {
 
 const parseQuery = (query: string) => query.toLowerCase().trim()
 
-const buildLocalResponse = (input: string): { text: string; items?: ChatMessage['items'] } => {
+const buildLocalResponse = (input: string, mpladsWorks: MpladsWork[]): { text: string; items?: ChatMessage['items'] } => {
   const normalized = parseQuery(input)
   const priorityWorks = [...mpladsWorks].sort((a, b) => (b.riskScore ?? 0) - (a.riskScore ?? 0)).slice(0, 5)
 
@@ -51,7 +58,10 @@ const buildLocalResponse = (input: string): { text: string; items?: ChatMessage[
     }
   }
 
-  const matchId = input.match(/MPL-\d+/i)?.[0]?.toUpperCase()
+  // Matches both the old demo ID shape (MPL-4821) and real MPLADS portal IDs
+  // (MP18041-2024-2025-142733) — both start "MP", optionally "L", then a
+  // dash-separated digit run.
+  const matchId = input.match(/MPL?-?\d+(?:-\d+)*/i)?.[0]?.toUpperCase()
   if (normalized.includes('why is') && matchId) {
     const work = mpladsWorks.find((item) => item.id === matchId) ?? mpladsWorks[0]
     const reasons = work.analysis?.explanations ?? ['No specific explanation available.']
@@ -96,17 +106,21 @@ const buildLocalResponse = (input: string): { text: string; items?: ChatMessage[
     }
   }
 
-  if (normalized.includes('high risk works in chennai')) {
-    const works = mpladsWorks.filter((work) => work.district.toLowerCase() === 'chennai' && (work.riskLevel === 'High' || work.riskLevel === 'Critical'))
+  const districtQueryMatch = normalized.match(/high risk works? in ([a-z\s]+)$/)
+  if (districtQueryMatch) {
+    const queriedDistrict = districtQueryMatch[1].trim()
+    const works = mpladsWorks.filter(
+      (work) => work.district.toLowerCase().includes(queriedDistrict) && (work.riskLevel === 'High' || work.riskLevel === 'Critical'),
+    )
     if (works.length === 0) {
       return {
-        text: 'No high-risk works are present in Chennai within the current demo dataset. The available MPLADS work data does not include Chennai records, so this result is limited to the local dataset. Recommendations are based on the available MPLADS data and should be verified by the appropriate authority.',
+        text: `No high-risk works matching "${queriedDistrict}" were found in the current dataset. Recommendations are based on the available MPLADS data and should be verified by the appropriate authority.`,
       }
     }
 
     return {
-      text: `The dataset includes ${works.length} high-risk work(s) in Chennai. These require review against location, expenditure pacing, and implementation quality. Recommendations are based on the available MPLADS work data and should be verified by the appropriate authority.`,
-      items: works.map((work) => ({
+      text: `The dataset includes ${works.length} high-risk work(s) matching "${queriedDistrict}". These require review against location, expenditure pacing, and implementation quality. Recommendations are based on the available MPLADS work data and should be verified by the appropriate authority.`,
+      items: works.slice(0, 5).map((work) => ({
         id: work.id,
         title: work.workName,
         subtitle: `${work.district} • ${work.currentStatus}`,
@@ -117,8 +131,11 @@ const buildLocalResponse = (input: string): { text: string; items?: ChatMessage[
 
   if (normalized.includes('biggest financial anomaly') || normalized.includes('financial anomaly')) {
     const largest = [...mpladsWorks].sort((a, b) => (b.costVariancePct || 0) - (a.costVariancePct || 0))[0]
+    if (!largest) {
+      return { text: 'No works are available in the current dataset to assess for financial anomalies.' }
+    }
     return {
-      text: `${largest?.id ?? 'MPL-4612'} shows the strongest financial anomaly in the current dataset, with a cost variance of ${largest?.costVariancePct?.toFixed(1) ?? '0'}% against comparable works. This pattern requires review of billing records, scope revisions, and procurement justification. Recommendations are based on the available MPLADS work data and should be verified by the appropriate authority.`,
+      text: `${largest.id} shows the strongest financial anomaly in the current dataset, with a cost variance of ${largest.costVariancePct?.toFixed(1) ?? '0'}% against comparable works. This pattern requires review of billing records, scope revisions, and procurement justification. Recommendations are based on the available MPLADS work data and should be verified by the appropriate authority.`,
       items: [
         {
           id: largest.id,
@@ -144,6 +161,7 @@ const buildLocalResponse = (input: string): { text: string; items?: ChatMessage[
 
 
 export function CopilotPage() {
+  const { works: mpladsWorks } = useWorks()
   const [messages, setMessages] = useState<ChatMessage[]>([
     {
       id: 'welcome',
@@ -155,7 +173,8 @@ export function CopilotPage() {
   const [input, setInput] = useState('')
   const [isLoading, setIsLoading] = useState(false)
 
-  const suggestionSet = useMemo(() => suggestionPrompts, [])
+  const suggestionSet = useMemo(() => buildSuggestionPrompts(mpladsWorks), [mpladsWorks])
+  const topPriorityWork = useMemo(() => [...mpladsWorks].sort((a, b) => (b.riskScore ?? 0) - (a.riskScore ?? 0))[0], [mpladsWorks])
 
   const sendQuery = async (query: string) => {
     const trimmed = query.trim()
@@ -166,28 +185,13 @@ export function CopilotPage() {
     setInput('')
     setIsLoading(true)
 
-    const workData = [...mpladsWorks].sort((a, b) => (b.riskScore ?? 0) - (a.riskScore ?? 0)).slice(0, 5)
-    const targetWork =
-      mpladsWorks.find((work) => trimmed.toLowerCase().includes(work.id.toLowerCase())) ??
-      mpladsWorks.find((work) => work.riskLevel === 'High' || work.riskLevel === 'Critical')
-    const riskScore = targetWork?.riskScore ?? workData[0]?.riskScore ?? 0
-    const anomalyExplanations = targetWork?.analysis?.explanations ?? workData[0]?.analysis?.explanations ?? []
-    const relatedWorks = targetWork
-      ? mpladsWorks.filter((work) => work.category === targetWork.category && work.id !== targetWork.id).slice(0, 3)
-      : workData.slice(0, 3)
-
     try {
-      const response = await fetch('/api/copilot', {
+      // The server retrieves the works relevant to this question itself
+      // (server/retrieval.js) instead of us guessing a fixed top-N slice here.
+      const payload = await apiFetch<{ answer: string }>('/copilot', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ question: trimmed, workData, riskScore, anomalyExplanations, relatedWorks }),
+        body: JSON.stringify({ question: trimmed }),
       })
-
-      const payload = await response.json()
-
-      if (!response.ok) {
-        throw new Error(payload?.error || 'The AI service could not answer this request.')
-      }
 
       setMessages((current) => [
         ...current,
@@ -197,8 +201,8 @@ export function CopilotPage() {
           text: payload.answer || 'The assistant did not return a response.',
         },
       ])
-    } catch (error) {
-      const fallback = buildLocalResponse(trimmed)
+    } catch {
+      const fallback = buildLocalResponse(trimmed, mpladsWorks)
       setMessages((current) => [
         ...current,
         {
@@ -215,13 +219,13 @@ export function CopilotPage() {
 
   return (
     <div className="space-y-6">
-      <div className="rounded-2xl border border-slate-800 bg-slate-900/75 p-5 shadow-xl shadow-slate-950/20">
+      <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
         <div className="flex items-center justify-between gap-4">
           <div>
-            <p className="text-[10px] uppercase tracking-[0.28em] text-slate-400">Government AI assistant</p>
-            <h2 className="mt-2 text-2xl font-semibold tracking-tight text-white">AI Copilot</h2>
+            <p className="text-[10px] uppercase tracking-[0.28em] text-slate-500">Government AI assistant</p>
+            <h2 className="mt-2 text-2xl font-semibold tracking-tight text-slate-900">AI Copilot</h2>
           </div>
-          <div className="flex items-center gap-2 rounded-xl border border-cyan-500/30 bg-cyan-500/10 px-3 py-2 text-sm text-cyan-200">
+          <div className="flex items-center gap-2 rounded-xl border border-cyan-200 bg-cyan-50 px-3 py-2 text-sm text-cyan-700">
             <Bot className="h-4 w-4" />
             Live reasoning
           </div>
@@ -229,8 +233,8 @@ export function CopilotPage() {
       </div>
 
       <div className="grid gap-6 xl:grid-cols-[1.3fr_0.7fr]">
-        <div className="rounded-2xl border border-slate-800 bg-slate-900/75 p-4 shadow-xl shadow-slate-950/20">
-          <div className="mb-4 flex items-center gap-2 text-cyan-300">
+        <div className="min-w-0 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+          <div className="mb-4 flex items-center gap-2 text-cyan-700">
             <MessageSquareQuote className="h-4 w-4" />
             <span className="text-[10px] uppercase tracking-[0.22em]">Officer briefing</span>
           </div>
@@ -241,8 +245,8 @@ export function CopilotPage() {
                 key={message.id}
                 className={`max-w-[85%] rounded-2xl border p-4 ${
                   message.role === 'user'
-                    ? 'ml-auto border-cyan-500/30 bg-cyan-500/10 text-cyan-50'
-                    : 'border-slate-800 bg-slate-950/60 text-slate-200'
+                    ? 'ml-auto border-cyan-200 bg-cyan-50 text-cyan-900'
+                    : 'border-slate-200 bg-slate-50 text-slate-700'
                 }`}
               >
                 <p className="text-sm leading-6">{message.text}</p>
@@ -250,18 +254,18 @@ export function CopilotPage() {
                 {message.items && message.items.length > 0 && (
                   <div className="mt-4 space-y-3">
                     {message.items.map((item) => (
-                      <div key={item.id} className="rounded-xl border border-slate-700 bg-slate-900/80 p-3">
+                      <div key={item.id} className="rounded-xl border border-slate-200 bg-white p-3">
                         <div className="flex items-center justify-between gap-3">
                           <div>
-                            <p className="text-[10px] uppercase tracking-[0.18em] text-slate-400">{item.id}</p>
-                            <p className="mt-1 font-medium text-white">{item.title}</p>
+                            <p className="text-[10px] uppercase tracking-[0.18em] text-slate-500">{item.id}</p>
+                            <p className="mt-1 font-medium text-slate-900">{item.title}</p>
                           </div>
-                          {item.meta[0] && <span className="text-xs text-cyan-200">{item.meta[0]}</span>}
+                          {item.meta[0] && <span className="text-xs text-cyan-700">{item.meta[0]}</span>}
                         </div>
-                        {item.subtitle && <p className="mt-2 text-xs text-slate-400">{item.subtitle}</p>}
+                        {item.subtitle && <p className="mt-2 text-xs text-slate-500">{item.subtitle}</p>}
                         <div className="mt-3 flex flex-wrap gap-2">
                           {item.meta.map((metaItem) => (
-                            <span key={`${item.id}-${metaItem}`} className="rounded-full border border-slate-700 bg-slate-950/60 px-2 py-1 text-[10px] text-slate-300">
+                            <span key={`${item.id}-${metaItem}`} className="rounded-full border border-slate-200 bg-slate-50 px-2 py-1 text-[10px] text-slate-600">
                               {metaItem}
                             </span>
                           ))}
@@ -274,7 +278,7 @@ export function CopilotPage() {
             ))}
           </div>
 
-          <div className="mt-5 flex gap-3 rounded-2xl border border-slate-800 bg-slate-950/60 p-3">
+          <div className="mt-5 flex gap-3 rounded-2xl border border-slate-200 bg-slate-50 p-3">
             <input
               value={input}
               onChange={(event) => setInput(event.target.value)}
@@ -284,13 +288,13 @@ export function CopilotPage() {
                 }
               }}
               placeholder="Ask about risk, delay, duplicates or district filters"
-              className="flex-1 bg-transparent text-sm text-white placeholder:text-slate-500 focus:outline-none"
+              className="flex-1 bg-transparent text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none"
             />
             <button
               type="button"
               onClick={() => void sendQuery(input)}
               disabled={isLoading}
-              className="inline-flex items-center gap-2 rounded-xl border border-cyan-500/30 bg-cyan-500/10 px-3 py-2 text-sm font-medium text-cyan-200 transition hover:bg-cyan-500/15 disabled:cursor-not-allowed disabled:opacity-60"
+              className="inline-flex items-center gap-2 rounded-xl border border-cyan-200 bg-cyan-50 px-3 py-2 text-sm font-medium text-cyan-700 transition hover:bg-cyan-100 disabled:cursor-not-allowed disabled:opacity-60"
             >
               {isLoading ? 'Thinking...' : 'Send'}
               <Send className="h-4 w-4" />
@@ -298,9 +302,9 @@ export function CopilotPage() {
           </div>
         </div>
 
-        <aside className="space-y-4">
-          <div className="rounded-2xl border border-slate-800 bg-slate-900/75 p-5 shadow-xl shadow-slate-950/20">
-            <div className="flex items-center gap-2 text-amber-300">
+        <aside className="min-w-0 space-y-4">
+          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+            <div className="flex items-center gap-2 text-amber-700">
               <Sparkles className="h-4 w-4" />
               <span className="text-[10px] uppercase tracking-[0.22em]">Suggested prompts</span>
             </div>
@@ -310,7 +314,7 @@ export function CopilotPage() {
                   key={prompt}
                   type="button"
                   onClick={() => sendQuery(prompt)}
-                  className="rounded-full border border-slate-700 bg-slate-950/60 px-3 py-1.5 text-xs text-slate-200 transition hover:border-cyan-500/40 hover:text-cyan-100"
+                  className="rounded-full border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs text-slate-700 transition hover:border-cyan-300 hover:text-cyan-700"
                 >
                   {prompt}
                 </button>
@@ -318,25 +322,29 @@ export function CopilotPage() {
             </div>
           </div>
 
-          <div className="rounded-2xl border border-slate-800 bg-slate-900/75 p-5 shadow-xl shadow-slate-950/20">
-            <div className="flex items-center gap-2 text-emerald-300">
+          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+            <div className="flex items-center gap-2 text-emerald-700">
               <Bot className="h-4 w-4" />
               <span className="text-[10px] uppercase tracking-[0.22em]">Operational note</span>
             </div>
-            <p className="mt-4 text-sm leading-6 text-slate-300">
+            <p className="mt-4 text-sm leading-6 text-slate-600">
               Recommendations are generated from the available MPLADS work dataset and should be verified by the appropriate authority before action or escalation.
             </p>
           </div>
 
-          <div className="rounded-2xl border border-slate-800 bg-slate-900/75 p-5 shadow-xl shadow-slate-950/20">
-            <div className="flex items-center gap-2 text-cyan-300">
+          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+            <div className="flex items-center gap-2 text-cyan-700">
               <ArrowRight className="h-4 w-4" />
               <span className="text-[10px] uppercase tracking-[0.22em]">Quick summary</span>
             </div>
-            <div className="mt-4 space-y-3 text-sm text-slate-300">
-              <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3">Top priority: MPL-4821</div>
-              <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3">Duplicate cluster: 3 linked works</div>
-              <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3">Delayed portfolio: 7 works</div>
+            <div className="mt-4 space-y-3 text-sm text-slate-600">
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">Top priority: {topPriorityWork?.id ?? 'No works yet'}</div>
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                Duplicate cluster: {mpladsWorks.filter((work) => work.isDuplicateCandidate).length} linked works
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                Delayed portfolio: {mpladsWorks.filter((work) => work.isDelayed).length} works
+              </div>
             </div>
           </div>
         </aside>

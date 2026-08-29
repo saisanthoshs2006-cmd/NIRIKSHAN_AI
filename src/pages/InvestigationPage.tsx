@@ -15,61 +15,70 @@ import { useNavigate, useParams } from 'react-router-dom'
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import { RiskBadge } from '../components/RiskBadge'
 import { RiskScore } from '../components/RiskScore'
-import { mpladsWorks } from '../data/mockData'
+import type { MpladsWork } from '../data/mockData'
+import { useWorks } from '../hooks/useWorks'
+import { apiFetch } from '../lib/api'
+import { calculateTokenSimilarity as tokenOverlap, getDistanceKm } from '../lib/similarity'
 
-const normalizeText = (value: string) =>
-  value
-    .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, ' ')
-    .split(/\s+/)
-    .filter(Boolean)
-
-const calculateTokenSimilarity = (a: string, b: string) => {
-  const aTokens = new Set(normalizeText(a))
-  const bTokens = new Set(normalizeText(b))
-  const overlap = [...aTokens].filter((token) => bTokens.has(token)).length
-  const union = new Set([...aTokens, ...bTokens]).size || 1
-  return (overlap / union) * 100
-}
-
-const calculateDistanceKm = (aLat: number, aLng: number, bLat: number, bLng: number) => {
-  const toRad = (value: number) => (value * Math.PI) / 180
-  const dLat = toRad(bLat - aLat)
-  const dLng = toRad(bLng - aLng)
-  const lat1 = toRad(aLat)
-  const lat2 = toRad(bLat)
-  const haversine =
-    Math.sin(dLat / 2) ** 2 +
-    Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLng / 2) ** 2
-
-  return 2 * 6371 * Math.asin(Math.sqrt(haversine))
-}
+const calculateTokenSimilarity = (a: string, b: string) => tokenOverlap(a, b) * 100
+const calculateDistanceKm = getDistanceKm
 
 const formatCurrency = (amount: number) =>
   new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 0 }).format(amount)
 
 const severityStyles = {
-  Low: 'bg-emerald-500/10 text-emerald-300 border border-emerald-500/20',
-  Medium: 'bg-amber-500/10 text-amber-300 border border-amber-500/20',
-  High: 'bg-orange-500/10 text-orange-300 border border-orange-500/20',
-  Critical: 'bg-red-500/10 text-red-300 border border-red-500/20',
+  Low: 'bg-emerald-50 text-emerald-700 border border-emerald-200',
+  Medium: 'bg-amber-50 text-amber-700 border border-amber-200',
+  High: 'bg-orange-50 text-orange-700 border border-orange-200',
+  Critical: 'bg-red-50 text-red-700 border border-red-200',
 } as const
 
 export function InvestigationPage() {
   const { id } = useParams()
+  const { works, isLoading, error } = useWorks()
+  const work = works.find((entry) => entry.id === id) ?? works[0]
+
+  if (isLoading) {
+    return <div className="p-6 text-sm text-slate-500">Loading works…</div>
+  }
+
+  if (error) {
+    return <div className="rounded-2xl border border-red-200 bg-red-50 p-6 text-sm text-red-700">{error}</div>
+  }
+
+  if (!work) {
+    return <div className="rounded-2xl border border-slate-200 bg-white p-6 text-sm text-slate-600">No works available yet.</div>
+  }
+
+  return <InvestigationDetail work={work} allWorks={works} />
+}
+
+function InvestigationDetail({ work, allWorks: mpladsWorks }: { work: MpladsWork; allWorks: MpladsWork[] }) {
   const navigate = useNavigate()
-  const work = mpladsWorks.find((entry) => entry.id === id) ?? mpladsWorks[0]
   const [showSimilarWorks, setShowSimilarWorks] = useState(false)
 
+  const hasCoords = work.latitude !== null && work.longitude !== null
+
   const similarWorks = useMemo(
-    () =>
-      mpladsWorks
-        .filter((entry) => entry.category === work.category && entry.id !== work.id)
+    () => {
+      // Real MPLADS portal data has no coordinates and can have thousands of
+      // national peers in one category — narrow to the same constituency
+      // first (both a more meaningful "nearby" proxy and what keeps this
+      // client-side computation from running over the whole category).
+      const candidates = mpladsWorks.filter((entry) => {
+        if (entry.category !== work.category || entry.id === work.id) return false
+        if (hasCoords) return entry.latitude !== null && entry.longitude !== null
+        return Boolean(work.constituency) && entry.constituency === work.constituency
+      })
+
+      return candidates
         .map((candidate) => {
           const descriptionSimilarity = calculateTokenSimilarity(work.description, candidate.description)
-          const distanceKm = calculateDistanceKm(work.latitude, work.longitude, candidate.latitude, candidate.longitude)
           const costSimilarity = 100 - (Math.abs(work.sanctionedAmount - candidate.sanctionedAmount) / Math.max(work.sanctionedAmount, candidate.sanctionedAmount)) * 100
-          const proximityScore = Math.max(0, 100 - distanceKm * 100)
+          const distanceKm = hasCoords && candidate.latitude !== null && candidate.longitude !== null
+            ? calculateDistanceKm(work.latitude as number, work.longitude as number, candidate.latitude, candidate.longitude)
+            : null
+          const proximityScore = distanceKm !== null ? Math.max(0, 100 - distanceKm * 100) : 100
           const overlapScore = Math.round(
             descriptionSimilarity * 0.45 + costSimilarity * 0.35 + proximityScore * 0.2,
           )
@@ -83,14 +92,18 @@ export function InvestigationPage() {
           }
         })
         .sort((a, b) => b.overlapScore - a.overlapScore)
-        .slice(0, 4),
-    [work],
+        .slice(0, 4)
+    },
+    [work, mpladsWorks, hasCoords],
   )
 
   const strongestOverlap = similarWorks[0]
-  const referenceDistanceMeters = Math.round((work.nearDuplicateDistanceKm ?? strongestOverlap?.distanceKm ?? 0.21) * 1000)
+  const referenceDistanceKm = work.nearDuplicateDistanceKm ?? strongestOverlap?.distanceKm ?? null
+  const referenceDistanceMeters = referenceDistanceKm !== null ? Math.round(referenceDistanceKm * 1000) : null
   const overlapSummary = strongestOverlap
-    ? `Potential overlap detected because both works have highly similar descriptions, similar sanctioned costs, and are located only ${referenceDistanceMeters} metres apart.`
+    ? referenceDistanceMeters !== null
+      ? `Potential overlap detected because both works have highly similar descriptions, similar sanctioned costs, and are located only ${referenceDistanceMeters} metres apart.`
+      : `Potential overlap detected because both works have highly similar descriptions, similar sanctioned costs, and fall within the same constituency (${work.constituency || 'unknown'}).`
     : 'Potential overlap detected because both works share a similar scope and cost profile.'
 
   const riskFactors = (work.analysis?.riskFactors ?? []).map((factor) => {
@@ -176,27 +189,11 @@ export function InvestigationPage() {
     setIsGeneratingBrief(true)
 
     try {
-      const response = await fetch('/api/investigation-brief', {
+      const payload = await apiFetch<{ brief?: string }>('/investigation-brief', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          work,
-          anomalyData: {
-            riskScore: work.riskScore,
-            riskLevel: work.riskLevel,
-            explanations: work.analysis?.explanations ?? [],
-            relatedWorks: similarWorks.slice(0, 3),
-            vendorWorks: mpladsWorks.filter((item) => item.vendor === work.vendor && item.id !== work.id).slice(0, 3),
-            agencyWorks: mpladsWorks.filter((item) => item.implementingAgency === work.implementingAgency && item.id !== work.id).slice(0, 3),
-          },
-        }),
+        body: JSON.stringify({ workId: work.id }),
       })
 
-      if (!response.ok) {
-        return
-      }
-
-      const payload = await response.json()
       if (payload?.brief && typeof payload.brief === 'string') {
         const parsed = payload.brief
           .split(/\n{2,}/)
@@ -237,36 +234,36 @@ export function InvestigationPage() {
 
   return (
     <div className="space-y-6">
-      <div className="rounded-3xl border border-slate-800 bg-slate-900/75 p-5 shadow-2xl shadow-slate-950/20">
+      <div className="min-w-0 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm">
         <div className="flex flex-col gap-5 xl:flex-row xl:items-start xl:justify-between">
           <div className="space-y-4">
             <div className="flex items-center gap-3">
-              <span className="rounded-full border border-cyan-500/30 bg-cyan-500/10 px-2 py-1 text-[10px] font-medium uppercase tracking-[0.22em] text-cyan-200">
+              <span className="rounded-full border border-cyan-200 bg-cyan-50 px-2 py-1 text-[10px] font-medium uppercase tracking-[0.22em] text-cyan-700">
                 {work.id}
               </span>
-              <span className="text-[10px] uppercase tracking-[0.28em] text-slate-400">Work investigation</span>
+              <span className="text-[10px] uppercase tracking-[0.28em] text-slate-500">Work investigation</span>
             </div>
             <div>
-              <h2 className="text-3xl font-semibold tracking-tight text-white">{work.workName}</h2>
+              <h2 className="text-3xl font-semibold tracking-tight text-slate-900">{work.workName}</h2>
             </div>
-            <div className="flex flex-wrap items-center gap-3 text-sm text-slate-300">
-              <span className="inline-flex items-center gap-2 rounded-full border border-slate-700 bg-slate-950/60 px-3 py-1.5">
-                <MapPin className="h-4 w-4 text-cyan-300" /> {work.district}, {work.state}
+            <div className="flex flex-wrap items-center gap-3 text-sm text-slate-600">
+              <span className="inline-flex items-center gap-2 rounded-full border border-slate-200 bg-slate-50 px-3 py-1.5">
+                <MapPin className="h-4 w-4 text-cyan-700" /> {work.district}, {work.state}
               </span>
-              <span className="inline-flex items-center gap-2 rounded-full border border-slate-700 bg-slate-950/60 px-3 py-1.5">
-                <Building2 className="h-4 w-4 text-cyan-300" /> {work.implementingAgency}
+              <span className="inline-flex items-center gap-2 rounded-full border border-slate-200 bg-slate-50 px-3 py-1.5">
+                <Building2 className="h-4 w-4 text-cyan-700" /> {work.implementingAgency}
               </span>
-              <span className="inline-flex items-center gap-2 rounded-full border border-slate-700 bg-slate-950/60 px-3 py-1.5">
-                <CalendarClock className="h-4 w-4 text-cyan-300" /> {work.currentStatus}
+              <span className="inline-flex items-center gap-2 rounded-full border border-slate-200 bg-slate-50 px-3 py-1.5">
+                <CalendarClock className="h-4 w-4 text-cyan-700" /> {work.currentStatus}
               </span>
             </div>
           </div>
 
-          <div className="w-full max-w-sm rounded-2xl border border-slate-800 bg-slate-950/70 p-4">
+          <div className="w-full max-w-sm rounded-2xl border border-slate-200 bg-slate-50 p-4">
             <div className="flex items-center justify-between gap-3">
               <div>
-                <p className="text-[10px] uppercase tracking-[0.22em] text-slate-400">Overall AI risk score</p>
-                <p className="mt-2 text-3xl font-semibold text-white">{work.riskScore}</p>
+                <p className="text-[10px] uppercase tracking-[0.22em] text-slate-500">Overall AI risk score</p>
+                <p className="mt-2 text-3xl font-semibold text-slate-900">{work.riskScore}</p>
               </div>
               <RiskBadge level={work.riskLevel} />
             </div>
@@ -277,101 +274,107 @@ export function InvestigationPage() {
         </div>
       </div>
 
-      <section className="rounded-3xl border border-slate-800 bg-slate-900/75 p-5 shadow-xl shadow-slate-950/20">
-        <div className="mb-5 flex items-center gap-2 text-cyan-300">
+      <section className="min-w-0 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm">
+        <div className="mb-5 flex items-center gap-2 text-cyan-700">
           <ShieldAlert className="h-5 w-5" />
           <span className="text-[10px] uppercase tracking-[0.28em]">Work digital twin</span>
         </div>
 
         <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-          <div className="rounded-2xl border border-slate-800 bg-slate-950/60 p-4">
+          <div className="min-w-0 rounded-2xl border border-slate-200 bg-slate-50 p-4">
             <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Sanctioned amount</p>
-            <p className="mt-3 text-2xl font-semibold text-white">{formatCurrency(work.sanctionedAmount)}</p>
+            <p className="mt-3 text-2xl font-semibold text-slate-900">{formatCurrency(work.sanctionedAmount)}</p>
           </div>
-          <div className="rounded-2xl border border-slate-800 bg-slate-950/60 p-4">
+          <div className="min-w-0 rounded-2xl border border-slate-200 bg-slate-50 p-4">
             <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Expenditure</p>
-            <p className="mt-3 text-2xl font-semibold text-white">{formatCurrency(work.expenditure)}</p>
+            <p className="mt-3 text-2xl font-semibold text-slate-900">{formatCurrency(work.expenditure)}</p>
           </div>
-          <div className="rounded-2xl border border-slate-800 bg-slate-950/60 p-4">
+          <div className="min-w-0 rounded-2xl border border-slate-200 bg-slate-50 p-4">
             <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Financial progress</p>
-            <p className="mt-3 text-2xl font-semibold text-white">{work.financialProgress}%</p>
+            <p className="mt-3 text-2xl font-semibold text-slate-900">{work.financialProgress}%</p>
           </div>
-          <div className="rounded-2xl border border-slate-800 bg-slate-950/60 p-4">
+          <div className="min-w-0 rounded-2xl border border-slate-200 bg-slate-50 p-4">
             <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Physical progress</p>
-            <p className="mt-3 text-2xl font-semibold text-white">{work.physicalProgress}%</p>
+            <p className="mt-3 text-2xl font-semibold text-slate-900">{work.physicalProgress}%</p>
           </div>
-          <div className="rounded-2xl border border-slate-800 bg-slate-950/60 p-4">
+          <div className="min-w-0 rounded-2xl border border-slate-200 bg-slate-50 p-4">
             <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Expected completion</p>
-            <p className="mt-3 text-lg font-semibold text-white">{work.expectedCompletionDate}</p>
+            <p className="mt-3 text-lg font-semibold text-slate-900">{work.expectedCompletionDate}</p>
           </div>
-          <div className="rounded-2xl border border-slate-800 bg-slate-950/60 p-4">
+          <div className="min-w-0 rounded-2xl border border-slate-200 bg-slate-50 p-4">
             <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Implementing agency</p>
-            <p className="mt-3 text-base font-semibold text-white">{work.implementingAgency}</p>
+            <p className="mt-3 text-base font-semibold text-slate-900">{work.implementingAgency}</p>
           </div>
-          <div className="rounded-2xl border border-slate-800 bg-slate-950/60 p-4">
-            <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Vendor</p>
-            <p className="mt-3 text-base font-semibold text-white">{work.vendor}</p>
+          <div className="min-w-0 rounded-2xl border border-slate-200 bg-slate-50 p-4">
+            <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Vendor / Implementing Office</p>
+            <p className="mt-3 text-base font-semibold text-slate-900">{work.vendor}</p>
           </div>
-          <div className="rounded-2xl border border-slate-800 bg-slate-950/60 p-4">
+          <div className="min-w-0 rounded-2xl border border-slate-200 bg-slate-50 p-4">
             <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Site signal</p>
-            <p className="mt-3 text-base font-semibold text-white">{work.nearDuplicateDistanceKm ? `${work.nearDuplicateDistanceKm.toFixed(2)} km proximity` : 'No close duplicate'}</p>
+            <p className="mt-3 text-base font-semibold text-slate-900">
+              {work.nearDuplicateDistanceKm
+                ? `${work.nearDuplicateDistanceKm.toFixed(2)} km proximity`
+                : work.isDuplicateCandidate
+                  ? 'Overlap flagged (same constituency)'
+                  : 'No close duplicate'}
+            </p>
           </div>
         </div>
       </section>
 
       <section className="grid gap-6 xl:grid-cols-[1.35fr_0.65fr]">
-        <div className="rounded-3xl border border-slate-800 bg-slate-900/75 p-5 shadow-xl shadow-slate-950/20">
+        <div className="min-w-0 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm">
           <div className="mb-5 flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2 text-blue-300">
+            <div className="flex items-center gap-2 text-blue-700">
               <TrendingUp className="h-5 w-5" />
               <span className="text-[10px] uppercase tracking-[0.28em]">Financial vs physical progress</span>
             </div>
-            <span className="text-xs text-slate-400">Current cycle</span>
+            <span className="text-xs text-slate-500">Current cycle</span>
           </div>
 
           <div className="h-[250px]">
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={progressData}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#334155" vertical={false} />
-                <XAxis dataKey="name" tickLine={false} axisLine={false} tick={{ fill: '#94a3b8', fontSize: 12 }} />
-                <YAxis domain={[0, 100]} tickLine={false} axisLine={false} tick={{ fill: '#94a3b8', fontSize: 12 }} />
+                <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
+                <XAxis dataKey="name" tickLine={false} axisLine={false} tick={{ fill: '#64748b', fontSize: 12 }} />
+                <YAxis domain={[0, 100]} tickLine={false} axisLine={false} tick={{ fill: '#64748b', fontSize: 12 }} />
                 <Tooltip
-                  contentStyle={{ backgroundColor: '#0f172a', border: '1px solid #1e293b', borderRadius: 12 }}
-                  labelStyle={{ color: '#f8fafc' }}
+                  contentStyle={{ backgroundColor: '#ffffff', border: '1px solid #e2e8f0', borderRadius: 12 }}
+                  labelStyle={{ color: '#0f172a' }}
                 />
-                <Bar dataKey="financial" fill="#38bdf8" radius={[8, 8, 0, 0]} />
+                <Bar dataKey="financial" fill="#0891b2" radius={[8, 8, 0, 0]} />
                 <Bar dataKey="physical" fill="#f97316" radius={[8, 8, 0, 0]} />
               </BarChart>
             </ResponsiveContainer>
           </div>
         </div>
 
-        <div className="rounded-3xl border border-slate-800 bg-slate-900/75 p-5 shadow-xl shadow-slate-950/20">
-          <div className="mb-5 flex items-center gap-2 text-emerald-300">
+        <div className="min-w-0 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm">
+          <div className="mb-5 flex items-center gap-2 text-emerald-700">
             <FileText className="h-5 w-5" />
             <span className="text-[10px] uppercase tracking-[0.28em]">AI assessment</span>
           </div>
-          <p className="text-base leading-7 text-slate-200">{summary}</p>
+          <p className="text-base leading-7 text-slate-700">{summary}</p>
         </div>
       </section>
 
       <section className="grid gap-6 xl:grid-cols-[1.05fr_0.95fr]">
-        <div className="rounded-3xl border border-slate-800 bg-slate-900/75 p-5 shadow-xl shadow-slate-950/20">
-          <div className="mb-5 flex items-center gap-2 text-amber-300">
+        <div className="min-w-0 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm">
+          <div className="mb-5 flex items-center gap-2 text-amber-700">
             <AlertTriangle className="h-5 w-5" />
             <span className="text-[10px] uppercase tracking-[0.28em]">Why AI flagged this work</span>
           </div>
 
           <div className="space-y-3">
             {riskFactors.map((factor) => (
-              <div key={factor.label} className="rounded-2xl border border-slate-800 bg-slate-950/60 p-4">
+              <div key={factor.label} className="min-w-0 rounded-2xl border border-slate-200 bg-slate-50 p-4">
                 <div className="flex items-center justify-between gap-3">
                   <div>
-                    <p className="text-sm font-medium text-white">{factor.label}</p>
-                    <p className="mt-1 text-xs text-slate-400">{factor.explanation}</p>
+                    <p className="text-sm font-medium text-slate-900">{factor.label}</p>
+                    <p className="mt-1 text-xs text-slate-500">{factor.explanation}</p>
                   </div>
                   <div className="text-right">
-                    <div className="text-base font-semibold text-cyan-200">+{factor.contribution}</div>
+                    <div className="text-base font-semibold text-cyan-700">+{factor.contribution}</div>
                     <span className={`mt-1 inline-flex rounded-full px-2 py-1 text-[10px] font-medium ${severityStyles[factor.severity as keyof typeof severityStyles]}`}>
                       {factor.severity}
                     </span>
@@ -383,8 +386,8 @@ export function InvestigationPage() {
         </div>
 
         <div className="space-y-6">
-          <div className="rounded-3xl border border-slate-800 bg-slate-900/75 p-5 shadow-xl shadow-slate-950/20">
-            <div className="mb-5 flex items-center gap-2 text-cyan-300">
+          <div className="min-w-0 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm">
+            <div className="mb-5 flex items-center gap-2 text-cyan-700">
               <Search className="h-5 w-5" />
               <span className="text-[10px] uppercase tracking-[0.28em]">Investigation tools</span>
             </div>
@@ -392,20 +395,20 @@ export function InvestigationPage() {
             <div className="space-y-3">
               <button
                 type="button"
-                onClick={() => navigate('/network')}
-                className="flex w-full items-center justify-between rounded-2xl border border-slate-700 bg-slate-950/60 px-4 py-3 text-left text-sm font-medium text-slate-200 transition hover:border-cyan-500/40 hover:bg-slate-900"
+                onClick={() => navigate(`/network/${work.id}`)}
+                className="flex w-full items-center justify-between rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-left text-sm font-medium text-slate-700 transition hover:border-cyan-300 hover:bg-white hover:shadow-sm"
               >
-                <span className="inline-flex items-center gap-2"><Network className="h-4 w-4 text-cyan-300" /> View Investigation Network</span>
-                <ArrowRight className="h-4 w-4 text-cyan-300" />
+                <span className="inline-flex items-center gap-2"><Network className="h-4 w-4 text-cyan-700" /> View Investigation Network</span>
+                <ArrowRight className="h-4 w-4 text-cyan-700" />
               </button>
 
               <button
                 type="button"
                 onClick={() => setShowSimilarWorks((current) => !current)}
-                className="flex w-full items-center justify-between rounded-2xl border border-slate-700 bg-slate-950/60 px-4 py-3 text-left text-sm font-medium text-slate-200 transition hover:border-cyan-500/40 hover:bg-slate-900"
+                className="flex w-full items-center justify-between rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-left text-sm font-medium text-slate-700 transition hover:border-cyan-300 hover:bg-white hover:shadow-sm"
               >
-                <span className="inline-flex items-center gap-2"><Search className="h-4 w-4 text-cyan-300" /> {showSimilarWorks ? 'Hide Similar Works' : 'Find Similar Works'}</span>
-                <ArrowRight className="h-4 w-4 text-cyan-300" />
+                <span className="inline-flex items-center gap-2"><Search className="h-4 w-4 text-cyan-700" /> {showSimilarWorks ? 'Hide Similar Works' : 'Find Similar Works'}</span>
+                <ArrowRight className="h-4 w-4 text-cyan-700" />
               </button>
 
               <button
@@ -417,7 +420,7 @@ export function InvestigationPage() {
                     briefRef.scrollIntoView({ behavior: 'smooth', block: 'start' })
                   }
                 }}
-                className="flex w-full items-center justify-between rounded-2xl border border-cyan-500/30 bg-cyan-500/10 px-4 py-3 text-left text-sm font-medium text-cyan-200 transition hover:bg-cyan-500/15 disabled:cursor-not-allowed disabled:opacity-60"
+                className="flex w-full items-center justify-between rounded-2xl border border-cyan-200 bg-cyan-50 px-4 py-3 text-left text-sm font-medium text-cyan-700 transition hover:bg-cyan-100 disabled:cursor-not-allowed disabled:opacity-60"
                 disabled={isGeneratingBrief}
               >
                 <span className="inline-flex items-center gap-2"><FileText className="h-4 w-4" /> {isGeneratingBrief ? 'Generating brief…' : 'Generate Investigation Brief'}</span>
@@ -427,18 +430,18 @@ export function InvestigationPage() {
           </div>
 
           {showSimilarWorks && (
-            <div className="rounded-3xl border border-slate-800 bg-slate-900/75 p-5 shadow-xl shadow-slate-950/20">
+            <div className="min-w-0 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm">
               <div className="mb-5 flex items-center justify-between gap-3">
-                <div className="flex items-center gap-2 text-amber-300">
+                <div className="flex items-center gap-2 text-amber-700">
                   <Search className="h-5 w-5" />
                   <span className="text-[10px] uppercase tracking-[0.28em]">Similar works comparison</span>
                 </div>
-                <span className="rounded-full border border-cyan-500/30 bg-cyan-500/10 px-2 py-1 text-[10px] uppercase tracking-[0.2em] text-cyan-200">
+                <span className="rounded-full border border-cyan-200 bg-cyan-50 px-2 py-1 text-[10px] uppercase tracking-[0.2em] text-cyan-700">
                   Strongest match: {strongestOverlap?.id ?? 'N/A'}
                 </span>
               </div>
 
-              <div className="mb-4 rounded-2xl border border-amber-500/30 bg-amber-500/10 p-4 text-sm leading-6 text-amber-100">
+              <div className="mb-4 rounded-2xl border border-amber-200 bg-amber-50 p-4 text-sm leading-6 text-amber-900">
                 <p>{overlapSummary}</p>
               </div>
 
@@ -446,53 +449,57 @@ export function InvestigationPage() {
                 {similarWorks.map((candidate) => (
                   <div
                     key={candidate.id}
-                    className={`rounded-2xl border p-4 ${candidate.id === strongestOverlap?.id ? 'border-cyan-500/50 bg-cyan-500/10' : 'border-slate-800 bg-slate-950/60'}`}
+                    className={`rounded-2xl border p-4 ${candidate.id === strongestOverlap?.id ? 'border-cyan-300 bg-cyan-50' : 'border-slate-200 bg-slate-50'}`}
                   >
                     <div className="flex flex-col gap-4 xl:flex-row xl:items-center xl:justify-between">
                       <div>
                         <div className="flex items-center gap-2">
-                          <p className="text-[10px] uppercase tracking-[0.2em] text-slate-400">{candidate.id}</p>
+                          <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">{candidate.id}</p>
                           {candidate.id === strongestOverlap?.id && (
-                            <span className="rounded-full border border-cyan-500/30 bg-cyan-500/10 px-2 py-1 text-[10px] uppercase tracking-[0.18em] text-cyan-200">
+                            <span className="rounded-full border border-cyan-200 bg-cyan-50 px-2 py-1 text-[10px] uppercase tracking-[0.18em] text-cyan-700">
                               Highest overlap
                             </span>
                           )}
                         </div>
-                        <h4 className="mt-2 text-lg font-semibold text-white">{candidate.workName}</h4>
+                        <h4 className="mt-2 text-lg font-semibold text-slate-900">{candidate.workName}</h4>
                       </div>
 
                       <div className="flex items-center gap-2">
-                        <span className="text-[10px] uppercase tracking-[0.2em] text-slate-400">Overlap</span>
-                        <span className="text-2xl font-semibold text-cyan-200">{candidate.overlapScore}%</span>
+                        <span className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Overlap</span>
+                        <span className="text-2xl font-semibold text-cyan-700">{candidate.overlapScore}%</span>
                       </div>
                     </div>
 
                     <div className="mt-4 grid gap-3 md:grid-cols-2 xl:grid-cols-5">
-                      <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-3">
+                      <div className="rounded-xl border border-slate-200 bg-white p-3">
                         <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Description similarity</p>
-                        <p className="mt-2 text-lg font-semibold text-white">{candidate.descriptionSimilarity}%</p>
+                        <p className="mt-2 text-lg font-semibold text-slate-900">{candidate.descriptionSimilarity}%</p>
                       </div>
-                      <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-3">
+                      <div className="rounded-xl border border-slate-200 bg-white p-3">
                         <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Distance</p>
-                        <p className="mt-2 text-lg font-semibold text-white">{(candidate.id === strongestOverlap?.id ? referenceDistanceMeters : Math.round(candidate.distanceKm * 1000))} m</p>
+                        <p className="mt-2 text-lg font-semibold text-slate-900">
+                          {candidate.distanceKm !== null
+                            ? `${candidate.id === strongestOverlap?.id ? (referenceDistanceMeters ?? Math.round(candidate.distanceKm * 1000)) : Math.round(candidate.distanceKm * 1000)} m`
+                            : 'Same constituency'}
+                        </p>
                       </div>
-                      <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-3">
+                      <div className="rounded-xl border border-slate-200 bg-white p-3">
                         <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Cost similarity</p>
-                        <p className="mt-2 text-lg font-semibold text-white">{candidate.costSimilarity}%</p>
+                        <p className="mt-2 text-lg font-semibold text-slate-900">{candidate.costSimilarity}%</p>
                       </div>
-                      <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-3 md:col-span-2 xl:col-span-2">
+                      <div className="rounded-xl border border-slate-200 bg-white p-3 md:col-span-2 xl:col-span-2">
                         <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Potential overlap score</p>
-                        <div className="mt-2 h-2.5 overflow-hidden rounded-full bg-slate-800">
-                          <div className="h-full rounded-full bg-cyan-400" style={{ width: `${candidate.overlapScore}%` }} />
+                        <div className="mt-2 h-2.5 overflow-hidden rounded-full bg-slate-100">
+                          <div className="h-full rounded-full bg-cyan-500" style={{ width: `${candidate.overlapScore}%` }} />
                         </div>
-                        <p className="mt-2 text-lg font-semibold text-white">{candidate.overlapScore}/100</p>
+                        <p className="mt-2 text-lg font-semibold text-slate-900">{candidate.overlapScore}/100</p>
                       </div>
                     </div>
                   </div>
                 ))}
               </div>
 
-              <div className="mt-5 rounded-2xl border border-slate-800 bg-slate-950/60 p-4 text-sm leading-6 text-slate-300">
+              <div className="mt-5 rounded-2xl border border-slate-200 bg-slate-50 p-4 text-sm leading-6 text-slate-600">
                 <p>
                   AI flags patterns for human verification. This does not establish fraud or wrongdoing.
                 </p>
@@ -500,7 +507,7 @@ export function InvestigationPage() {
             </div>
           )}
 
-          <div id="investigation-brief" className="rounded-3xl border border-slate-800 bg-white p-6 text-slate-900 shadow-2xl shadow-slate-950/20">
+          <div id="investigation-brief" className="rounded-3xl border border-slate-200 bg-white p-6 text-slate-900 shadow-sm">
             <div className="mb-6 border-b border-slate-300 pb-4">
               <div className="flex items-start justify-between gap-6">
                 <div>
@@ -519,34 +526,34 @@ export function InvestigationPage() {
             </div>
 
             <div className="grid gap-6 md:grid-cols-2 xl:grid-cols-3">
-              <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
+              <div className="min-w-0 rounded-2xl border border-slate-200 bg-slate-50 p-4">
                 <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Work ID</p>
                 <p className="mt-2 text-lg font-semibold">{brief.workId}</p>
               </div>
-              <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
+              <div className="min-w-0 rounded-2xl border border-slate-200 bg-slate-50 p-4">
                 <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Work Name</p>
                 <p className="mt-2 text-lg font-semibold">{brief.workName}</p>
               </div>
-              <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
+              <div className="min-w-0 rounded-2xl border border-slate-200 bg-slate-50 p-4">
                 <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">District</p>
                 <p className="mt-2 text-lg font-semibold">{brief.district}</p>
               </div>
-              <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
+              <div className="min-w-0 rounded-2xl border border-slate-200 bg-slate-50 p-4">
                 <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">State</p>
                 <p className="mt-2 text-lg font-semibold">{brief.state}</p>
               </div>
-              <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
+              <div className="min-w-0 rounded-2xl border border-slate-200 bg-slate-50 p-4">
                 <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Implementing Agency</p>
                 <p className="mt-2 text-base font-semibold">{brief.agency}</p>
               </div>
-              <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
-                <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Vendor</p>
+              <div className="min-w-0 rounded-2xl border border-slate-200 bg-slate-50 p-4">
+                <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Vendor / Implementing Office</p>
                 <p className="mt-2 text-base font-semibold">{brief.vendor}</p>
               </div>
             </div>
 
             <div className="mt-6 grid gap-6 lg:grid-cols-[0.7fr_1.3fr]">
-              <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
+              <div className="min-w-0 rounded-2xl border border-slate-200 bg-slate-50 p-4">
                 <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Risk Assessment</p>
                 <div className="mt-4 flex items-center justify-between gap-3">
                   <span className="text-4xl font-bold text-slate-900">{brief.score}</span>
@@ -558,7 +565,7 @@ export function InvestigationPage() {
                 <p className="mt-3 text-sm text-slate-600">Generated on {brief.generatedAt}</p>
               </div>
 
-              <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
+              <div className="min-w-0 rounded-2xl border border-slate-200 bg-slate-50 p-4">
                 <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Key Observations</p>
                 <ul className="mt-4 space-y-2 text-sm text-slate-700">
                   {brief.observations.map((observation) => (
@@ -578,7 +585,7 @@ export function InvestigationPage() {
             </div>
 
             <div className="mt-6 grid gap-6 lg:grid-cols-2">
-              <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
+              <div className="min-w-0 rounded-2xl border border-slate-200 bg-slate-50 p-4">
                 <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Related Works</p>
                 <div className="mt-4 space-y-4 text-sm text-slate-700">
                   <div>
@@ -586,7 +593,7 @@ export function InvestigationPage() {
                     <p className="mt-1">{brief.similarWorks}</p>
                   </div>
                   <div>
-                    <p className="font-semibold text-slate-900">Vendor-related works</p>
+                    <p className="font-semibold text-slate-900">Vendor/office-related works</p>
                     <p className="mt-1">{brief.vendorWorks}</p>
                   </div>
                   <div>
@@ -596,7 +603,7 @@ export function InvestigationPage() {
                 </div>
               </div>
 
-              <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
+              <div className="min-w-0 rounded-2xl border border-slate-200 bg-slate-50 p-4">
                 <p className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Recommended Verification Actions</p>
                 <ul className="mt-4 space-y-2 text-sm text-slate-700">
                   {brief.actions.map((action) => (
@@ -630,25 +637,25 @@ export function InvestigationPage() {
             </div>
           </div>
 
-          <div className="rounded-3xl border border-slate-800 bg-slate-900/75 p-5 shadow-xl shadow-slate-950/20">
-            <p className="text-[10px] uppercase tracking-[0.28em] text-slate-400">Key indicators</p>
+          <div className="min-w-0 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm">
+            <p className="text-[10px] uppercase tracking-[0.28em] text-slate-500">Key indicators</p>
             <div className="mt-4 space-y-4">
               <div>
-                <div className="mb-1 flex items-center justify-between text-sm text-slate-300">
+                <div className="mb-1 flex items-center justify-between text-sm text-slate-600">
                   <span>Risk confidence</span>
                   <span>{work.riskScore}</span>
                 </div>
-                <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-800">
-                  <div className="h-full rounded-full bg-red-400" style={{ width: `${work.riskScore}%` }} />
+                <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-100">
+                  <div className="h-full rounded-full bg-red-500" style={{ width: `${work.riskScore}%` }} />
                 </div>
               </div>
 
               <div>
-                <div className="mb-1 flex items-center justify-between text-sm text-slate-300">
+                <div className="mb-1 flex items-center justify-between text-sm text-slate-600">
                   <span>Progress alignment</span>
                   <span>{Math.abs(work.financialProgress - work.physicalProgress)}%</span>
                 </div>
-                <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-800">
+                <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-100">
                   <div className="h-full rounded-full bg-amber-400" style={{ width: `${Math.abs(work.financialProgress - work.physicalProgress)}%` }} />
                 </div>
               </div>

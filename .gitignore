@@ -26,3 +26,10 @@ dist-ssr
 *.sln
 *.sw?
 .vercel
+
+
+# local SQLite db (seed data lives in server/data/rawWorks.json, this is the runtime db file)
+server/data/nirikshan.db
+
+# duplicate of rawWorks.json left over from the PDF ingestion pipeline
+server/data/rawWorks.portal.json
