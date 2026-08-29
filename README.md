@@ -23,14 +23,63 @@ detection, vendor-network analysis, and an AI copilot for government reviewers.
 
 ## Running locally
 
+### 1. Prerequisites
+
+```bash
+node --version
+```
+
+Needs **Node.js v22.5 or newer** (v24 LTS recommended) — the backend uses Node's built-in
+`node:sqlite`, no extra native DB dependency to install. Also needs `git`.
+
+### 2. Clone the repo
+
+```bash
+git clone https://github.com/saisanthoshs2006-cmd/NIRIKSHAN_AI.git
+cd NIRIKSHAN_AI
+```
+
+### 3. Install dependencies
+
 ```bash
 npm install
+```
+
+### 4. Set up environment variables
+
+```bash
+cp .env.example .env
+```
+
+Open the new `.env` and fill in `GROQ_API_KEY` (free key from [console.groq.com](https://console.groq.com))
+for the AI Copilot and investigation-brief endpoints to work; the rest of the app functions without it.
+
+### 5. Start the backend (Terminal 1)
+
+```bash
 npm run server   # Express API on http://localhost:4001 (seeds the SQLite DB on first run)
+```
+
+Auto-seeds the SQLite database from the real MPLADS dataset on first run (only happens once —
+creates `server/data/nirikshan.db`).
+
+### 6. Start the frontend (Terminal 2)
+
+```bash
 npm run dev      # Vite dev server on http://localhost:5173 (proxies /api to the server above)
 ```
 
-Requires a `.env` file (copy `.env.example`) with `GROQ_API_KEY` set for the AI copilot and
-investigation-brief endpoints to work; the rest of the app functions without it.
+### 7. Open it
+
+Go to **http://localhost:5173** and log in with a demo account below.
+
+### Troubleshooting
+
+- `node:sqlite` errors → Node version too old, upgrade to v22.5+.
+- Port `4001` or `5173` already in use → kill whatever's on it, or edit the port in
+  `vite.config.ts` / `server/index.js`.
+- Copilot returns an error about `GROQ_API_KEY` → expected if `.env` wasn't filled in; everything
+  else still works.
 
 ### Demo accounts
 
